@@ -1,3 +1,4 @@
+import asyncio
 import async_timeout
 import logging
 from collections.abc import Iterable, Mapping
@@ -12,6 +13,7 @@ from connectlife.api import (
     LifeConnectTermsNotAcceptedError,
 )
 from connectlife.appliance import ConnectLifeAppliance, convert
+from homeassistant.components import persistent_notification
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import list_statistic_ids
 from homeassistant.const import Platform
@@ -57,6 +59,8 @@ class ConnectLifeCoordinator(DataUpdateCoordinator[dict[str, ConnectLifeApplianc
     def __init__(self, hass, api: ConnectLifeApi):
         """Initialize coordinator."""
         self.api = api
+        self._power_tasks: dict[str, asyncio.Task[None]] = {}
+        self._power_lock = asyncio.Lock()
         # Register of entities created this setup, keyed by unique ID (used by
         # cleanup_removed_entities). Instance-scoped so a reload — e.g. after
         # toggling a per-device option — starts fresh and prunes entities that
@@ -301,11 +305,63 @@ class ConnectLifeCoordinator(DataUpdateCoordinator[dict[str, ConnectLifeApplianc
                 translation_key="device_not_available",
                 translation_placeholders={"device": name or device_id},
             )
+        if (appliance.device_type_code, appliance.device_feature_code) == ("009", "104") and "t_power" in command:
+            async with self._power_lock:
+                previous = self._power_tasks.pop(device_id, None)
+                if previous:
+                    previous.cancel()
+                await self._send_command(appliance, command, properties)
+                expected = str(command["t_power"])
+                if expected in ("0", "1") and self.config_entry:
+                    self._power_tasks[device_id] = self.config_entry.async_create_background_task(
+                        self.hass, self._verify_power(device_id, expected, command), "ConnectLife verify power"
+                    )
+            return
+        await self._send_command(appliance, command, properties)
+
+    async def _send_command(self, appliance, command, properties):
+        device_id = appliance.device_id
         await self.api.update_appliance(appliance.puid, {k: str(v) for k, v in command.items()})
         appliance.status_list.update(properties)
         until = monotonic() + COMMAND_SETTLE_TIME.total_seconds()
         self._commanded.setdefault(device_id, {}).update({k: (convert(v), until) for k, v in properties.items()})
         self.async_update_listeners()
+
+    async def _verify_power(self, device_id: str, expected: str, command: Mapping[str, int | float | str]):
+        """Read the gateway directly: normalized appliances may reuse optimistic status."""
+        notification_id = f"connectlife_power_{device_id}"
+        for attempt in range(3):
+            await asyncio.sleep(12)
+            try:
+                async with asyncio.timeout(10):
+                    rows = await self.api.get_appliances_json()
+                row = next((item for item in rows if item.get("deviceId") == device_id), None)
+                if not row or str(row.get("offlineState")) != "1":
+                    continue
+                actual = str((row.get("statusList") or {}).get("t_power"))
+                if actual not in ("0", "1"):
+                    continue
+                async with self._power_lock:
+                    if self._power_tasks.get(device_id) is not asyncio.current_task():
+                        return
+                    device = self.data.get(device_id)
+                    if not device or device.offline_state != 1:
+                        continue
+                    self.apply_push_status(device.puid, {"t_power": actual})
+                    if actual == expected:
+                        persistent_notification.async_dismiss(self.hass, notification_id)
+                        return
+                    if attempt < 2:
+                        # Never replay an old setpoint, preset or fan setting.
+                        retry = {k: str(v) for k, v in command.items() if k in ("t_power", "t_beep")}
+                        await self.api.update_appliance(device.puid, retry)
+            except (LifeConnectError, TimeoutError, OSError) as err:
+                _LOGGER.warning("Power verification failed: %s", type(err).__name__)
+        action = "encendido" if expected == "1" else "apagado"
+        persistent_notification.async_create(
+            self.hass, f"No se pudo confirmar el {action} del aire. Comprueba el equipo.",
+            title="ConnectLife · Hisense", notification_id=notification_id,
+        )
 
     def add_entity(self, entity_unique_id: str, platform: Platform):
         """Add known entity."""
