@@ -78,3 +78,14 @@ async def test_other_model(power):
     c.data["a"].device_feature_code = "128"
     await c.async_update_device("a", {"t_power": 1}, {"t_power": 1})
     assert not c._power_tasks
+
+
+async def test_malformed_and_transport_errors(power):
+    c, notice = power
+    c.api.get_appliances_json.side_effect = [
+        [None], [{"deviceId": "a", "offlineState": 1, "statusList": ["invalid"]}], module.ClientError(),
+    ]
+    await c.async_update_device("a", {"t_power": 1}, {"t_power": 1})
+    await c._power_tasks["a"]
+    c.api.update_appliance.assert_awaited_once()
+    notice.async_create.assert_called_once()

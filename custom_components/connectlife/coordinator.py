@@ -1,5 +1,6 @@
 import asyncio
 import async_timeout
+from aiohttp import ClientError
 import logging
 from collections.abc import Iterable, Mapping
 from datetime import timedelta
@@ -335,10 +336,13 @@ class ConnectLifeCoordinator(DataUpdateCoordinator[dict[str, ConnectLifeApplianc
             try:
                 async with asyncio.timeout(10):
                     rows = await self.api.get_appliances_json()
-                row = next((item for item in rows if item.get("deviceId") == device_id), None)
+                row = next((item for item in rows if isinstance(item, dict) and item.get("deviceId") == device_id), None)
                 if not row or str(row.get("offlineState")) != "1":
                     continue
-                actual = str((row.get("statusList") or {}).get("t_power"))
+                status = row.get("statusList")
+                if not isinstance(status, dict):
+                    continue
+                actual = str(status.get("t_power"))
                 if actual not in ("0", "1"):
                     continue
                 async with self._power_lock:
@@ -354,8 +358,9 @@ class ConnectLifeCoordinator(DataUpdateCoordinator[dict[str, ConnectLifeApplianc
                     if attempt < 2:
                         # Never replay an old setpoint, preset or fan setting.
                         retry = {k: str(v) for k, v in command.items() if k in ("t_power", "t_beep")}
-                        await self.api.update_appliance(device.puid, retry)
-            except (LifeConnectError, TimeoutError, OSError) as err:
+                        async with asyncio.timeout(10):
+                            await self.api.update_appliance(device.puid, retry)
+            except (LifeConnectError, ClientError, ValueError, OSError) as err:
                 _LOGGER.warning("Power verification failed: %s", type(err).__name__)
         action = "encendido" if expected == "1" else "apagado"
         persistent_notification.async_create(
